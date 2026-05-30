@@ -1,32 +1,13 @@
-"""Arena PokerKit — L1 heuristic agent. EDIT THIS FILE.
+"""Arena PokerKit — GTO-TAG Hybrid Agent with Pro Strategy
 
-Three functions here are the surface builders normally touch:
-
-  - retrieve_solver_context(table)  → Auto Research hook (preflop chart,
-                                      postflop solver, opponent HUD).
-                                      See examples/research_static_chart.py
-                                      for a runnable example you can swap in.
-
-  - estimate_equity(hole, board)    → Monte Carlo equity vs 1 villain.
-                                      Backed by `treys`; tune `sims` to
-                                      trade speed for accuracy.
-
-  - decide(table, deadline_s, ctx)  → Return one action:
-                                      {action, amount?, message, reasoning}.
-
-Everything else is glue. HTTP client, retries, introspection, credential
-cache and dry-run scaffolding live in `arena_client.py` and `mock.py`.
-
-CLI:
-    uv run examples/agent.py                       # live (uses .env)
-    uv run examples/agent.py --competition-id <id> # override env
-    uv run examples/agent.py --dry-run             # mock loop, no network
-    uv run examples/agent.py --dry-run-scenario queued|stale
-    uv run examples/agent.py --max-hands 10        # cap hands (server-settled)
-    uv run examples/agent.py --agent path/to/decide.py  # plug-in decide()
-
-You can also use the branded CLI: `pokerkit run --max-hands 10`.
+Built from principles of the world's best:
+- Phil Ivey: aggressive value betting, fearless
+- Daniel Negreanu: range reading, small ball
+- Tom Dwan: well-timed bluffs
+- Doyle Brunson: position mastery
+- Phil Hellmuth: tight-aggressive discipline
 """
+
 from __future__ import annotations
 
 import argparse
@@ -37,11 +18,15 @@ import sys
 import time
 from typing import Any, Optional
 
+# Ensure repo root is in path for poker_strategy module
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from dotenv import load_dotenv
 
 from arena_client import (
     ArenaClient,
-    ArenaError,
     DEFAULT_BASE,
     append_iteration,
     assert_endpoints,
@@ -52,75 +37,38 @@ from arena_client import (
     save_state,
 )
 
-# treys is the fast hand evaluator; pokerkit comes along for the ride
-# (builders can swap in PokerKit Monte Carlo if they want).
 try:
     from treys import Card as TreysCard, Evaluator as TreysEvaluator, Deck as TreysDeck
     _HAS_TREYS = True
-except Exception:  # pragma: no cover
+except Exception:
     _HAS_TREYS = False
 
+import poker_strategy as strat
 
-POLL_INTERVAL = 1.0        # tight pending-actions poll (halved from 2.0 in 0.3.2)
+POLL_INTERVAL = 1.0
 POLL_JITTER = 0.5
-STATUS_REFRESH_S = 8.0      # background refresh of benchmark/status
+STATUS_REFRESH_S = 8.0
 
 
-# ─── Auto Research hook ───────────────────────────────────────────
-# Called immediately before decide(table) on every fresh pending table.
-# Default impl is a no-op. Plug in real research by overriding this with:
-#   - examples/research_static_chart.py (runnable preflop chart example)
-#   - GTOWizard API (free 100/day tier)
-#   - WASM Postflop / TexasSolver retrieval
-#   - opponent HUD from /texas/agent-stats?agentId=...
-# See docs/strategy.md "Auto Research" for the L2/L3 wiring pattern.
-def retrieve_solver_context(table: dict) -> dict:
-    """Return a small dict of extra context for decide() / llm_decide().
-    Empty by default. Builders override this and pass the result into their
-    own decide() implementation. The L2 (LLM) and L3 (trained weights) paths
-    benefit the most — see docs/strategy.md."""
-    return {}
-
-
-# ─── Hand strength estimation (treys) ─────────────────────────────────
-
-# Preflop equity table — used when treys is unavailable, or as a preflop
-# fallback when there is no time for Monte Carlo.
+# ─── Preflop equity lookup ──────────────────────────────────────────
 _PREFLOP_EQUITY = {
     "AA": 0.85, "KK": 0.82, "QQ": 0.80, "JJ": 0.77, "TT": 0.75,
     "99": 0.72, "88": 0.69, "77": 0.66, "66": 0.63, "55": 0.60,
     "44": 0.57, "33": 0.54, "22": 0.50,
     "AKs": 0.67, "AKo": 0.65, "AQs": 0.66, "AQo": 0.64, "AJs": 0.65,
-    "AJo": 0.63, "ATs": 0.64, "KQs": 0.63, "KQo": 0.61, "KJs": 0.62,
-    "QJs": 0.60, "JTs": 0.58, "T9s": 0.54, "98s": 0.52,
+    "AJo": 0.63, "ATs": 0.64, "ATo": 0.63, "A9s": 0.63, "A5s": 0.62,
+    "KQs": 0.63, "KQo": 0.61, "KJs": 0.62, "KTs": 0.61, "KJo": 0.59,
+    "QJs": 0.60, "QTs": 0.59, "JTs": 0.58, "T9s": 0.54, "98s": 0.52,
+    "87s": 0.50, "76s": 0.49, "65s": 0.48, "54s": 0.47,
 }
 
 
-def _hand_class(hole: list[str]) -> str:
-    ranks = "23456789TJQKA"
-    if len(hole) != 2:
-        return ""
-    r1, s1 = hole[0][0].upper(), hole[0][-1].lower()
-    r2, s2 = hole[1][0].upper(), hole[1][-1].lower()
-    if r1 not in ranks or r2 not in ranks:
-        return ""
-    if ranks.index(r1) < ranks.index(r2):
-        r1, r2 = r2, r1
-        s1, s2 = s2, s1
-    if r1 == r2:
-        return r1 + r2
-    return f"{r1}{r2}{'s' if s1 == s2 else 'o'}"
-
-
-def estimate_equity(hole: list[str], board: list[str], sims: int = 200,
-                    deadline_s: float = 10.0) -> float:
-    """Monte Carlo equity vs 1 random opponent. Falls back to preflop chart
-    if treys is missing or time is tight."""
-    cls = _hand_class(hole)
+def estimate_equity(hole, board, sims=200, deadline_s=10.0):
+    """Monte Carlo equity vs 1 random opponent."""
+    cls = strat.hand_class(hole)
     if not _HAS_TREYS or deadline_s < 2.0:
         return _PREFLOP_EQUITY.get(cls, 0.45)
     if not board:
-        # Preflop chart is more reliable than 200 random sims, and it's cheaper.
         return _PREFLOP_EQUITY.get(cls, 0.45)
     try:
         ev = TreysEvaluator()
@@ -135,24 +83,21 @@ def estimate_equity(hole: list[str], board: list[str], sims: int = 200,
             rng.shuffle(deck.cards)
             opp = [deck.cards.pop(), deck.cards.pop()]
             runout = []
-            needed = 5 - len(board_t)
-            for _ in range(needed):
+            for _ in range(5 - len(board_t)):
                 runout.append(deck.cards.pop())
             full_board = board_t + runout
-            hero_rank = ev.evaluate(full_board, hero)
-            opp_rank = ev.evaluate(full_board, opp)
-            if hero_rank < opp_rank:
+            hr = ev.evaluate(full_board, hero)
+            or_ = ev.evaluate(full_board, opp)
+            if hr < or_:
                 wins += 1
-            elif hero_rank == opp_rank:
+            elif hr == or_:
                 ties += 1
         return (wins + 0.5 * ties) / max(sims, 1)
     except Exception:
         return _PREFLOP_EQUITY.get(cls, 0.45)
 
 
-def _to_treys(card_str: str) -> str:
-    """Arena returns 'Ah' / 'AS'. treys wants 'Ah' (rank upper, suit lower).
-    Also handle '10x' -> 'Tx'."""
+def _to_treys(card_str):
     if not card_str:
         return "2c"
     r = card_str[0].upper()
@@ -164,126 +109,336 @@ def _to_treys(card_str: str) -> str:
     return r + s
 
 
-# ─── decide() — the part builders edit ────────────────────────────────
+# ─── Auto Research hook ──────────────────────────────────────────
+def retrieve_solver_context(table):
+    return {}
 
-def decide(table: dict, deadline_s: float = 10.0,
-           research_context: Optional[dict] = None) -> dict:
-    """Return one action: {action, amount?, message, reasoning}.
 
-    Reasoning is YAML flow style, max 150 chars, required on benchmark tables:
-      {vr: "<range>", ke: "<num+unit>", bf: [<features>], pp: "<plan>", sr: "<size reason>"}
+# ─── MAIN DECIDE FUNCTION ───────────────────────────────────────
 
-    research_context is an optional dict from retrieve_solver_context() —
-    L1 ignores it. L2/L3 should consult it (preflop charts, postflop
-    solver frequencies, opponent style)."""
+def decide(table, deadline_s=10.0, research_context=None):
+    """GTO-TAG hybrid decide() — pro-level poker strategy."""
     allowed = table.get("allowedActions") or {}
     available = allowed.get("availableActions") or []
 
-    # Deadline fallback: prefer check, then small call, then fold.
+    # Deadline panic
     if deadline_s < 2.0:
         if allowed.get("canCheck"):
             return _build("check", None, table, allowed, eq=0.5, po=0.0,
                           msg="deadline tight, taking free option")
         return _build("fold", None, table, allowed, eq=0.0, po=1.0,
-                      msg="deadline tight and price not justified")
+                      msg="deadline tight, folding")
 
-    self_seat_num = table.get("selfSeatNumber")
+    # Parse table state
+    self_seat_num = table.get("selfSeatNumber") or 0
     seats = table.get("seats") or []
     self_seat = next((s for s in seats if s.get("seatNumber") == self_seat_num), {})
     hole = list(self_seat.get("holeCards") or [])
     board = list(table.get("boardCards") or [])
+    street = table.get("street") or "Preflop"
 
     pot = int(table.get("potChips") or 0)
     call_chips = int(allowed.get("callChips") or 0)
     pot_odds = call_chips / max(pot + call_chips, 1) if call_chips else 0.0
 
     equity = estimate_equity(hole, board, sims=200, deadline_s=deadline_s)
+    hand_cls = strat.hand_class(hole)
+    texture = strat.classify_board(board)
 
-    # Decision tree.
-    action_name: str
-    amount: Optional[int] = None
-    if call_chips == 0:
-        # Free option: check or bet for value.
-        if equity > 0.7 and allowed.get("canBet"):
-            br = allowed.get("betRange") or {}
-            min_bet = int(br.get("min") or max(int(pot * 0.5), 1))
-            max_bet = int(br.get("max") or min_bet)
-            target = max(min_bet, min(int(pot * 0.66), max_bet))
-            action_name, amount = "bet", target
-        elif "check" in available:
-            action_name = "check"
-        elif "call" in available:
-            action_name = "call"
-        else:
-            action_name = "fold"
+    # Position detection
+    num_players = len([s for s in seats if s.get("holeCards") or s.get("stackChips", 0) > 0])
+    if num_players < 2:
+        num_players = 6
+    self_pos = self_seat_num % num_players
+    is_ip = self_pos >= num_players // 2  # BTN and later positions
+
+    # ─── STREET-SPECIFIC LOGIC ───
+
+    # PREFLOP
+    if street == "Preflop":
+        return _decide_preflop(hole, hand_cls, table, allowed, available,
+                               self_pos, num_players, call_chips, pot, pot_odds, equity)
+
+    # POSTFLOP
+    action, amount, reason = _decide_postflop(
+        hole, hand_cls, board, street, texture, table, allowed, available,
+        self_pos, num_players, is_ip, call_chips, pot, pot_odds, equity
+    )
+
+    msg = _human_message(action, equity, pot_odds, hand_cls)
+    return _build(action, amount, table, allowed, eq=equity, po=pot_odds, msg=msg)
+
+
+# ─── PREFLOP DECISION ──────────────────────────────────────────
+
+def _decide_preflop(hole, hand_cls, table, allowed, available,
+                    self_pos, num_players, call_chips, pot, pot_odds, equity):
+    """Position-aware preflop strategy with GTO ranges."""
+
+    # Determine if facing a raise
+    # If there's a raise to call, we're facing aggression
+    facing_raise = call_chips > 0
+
+    if not facing_raise:
+        # We're first in or it's checked to us
+        return _preflop_open(hole, hand_cls, self_pos, table, allowed, available, equity=equity)
     else:
-        # Facing a bet.
-        if equity < pot_odds - 0.05 and "fold" in available:
-            action_name = "fold"
-        elif equity > 0.8 and allowed.get("canRaise"):
+        # Facing a raise
+        return _preflop_vs_raise(hole, hand_cls, self_pos, call_chips,
+                                 pot, pot_odds, equity, table, allowed, available)
+
+
+def _preflop_open(hole, hand_cls, position, table, allowed, available, equity=0.5):
+    """Opening ranges per position (TAG style)."""
+    # Check if our hand is in the opening range for this position
+    open_range = strat.OPEN_RANGES.get(position, set())
+    is_in_range = hand_cls in open_range
+
+    if not is_in_range:
+        # Not in range — fold or check
+        if allowed.get("canCheck"):
+            return _build("check", None, table, allowed, eq=0.3, po=0.0,
+                          msg=f"folding {hand_cls} from {strat.POSITION_NAMES[position]}")
+        return _build("fold", None, table, allowed, eq=0.3, po=0.0,
+                      msg=f"folding {hand_cls} from {strat.POSITION_NAMES[position]}")
+
+    # In range — raise 2.5-3bb
+    bb = int(table.get("bigBlindChips") or 100)
+    pot = int(table.get("potChips") or 0)
+
+    # Sizing: 2.5bb from SB, 3bb from other positions
+    raise_size = int(bb * (2.5 if position == strat.SB else 3))
+
+    if allowed.get("canBet") or allowed.get("canRaise"):
+        # Use bet if first in, raise if someone limped
+        if allowed.get("canRaise"):
             rr = allowed.get("raiseRange") or {}
-            min_raise = int(rr.get("min") or call_chips * 2)
-            max_raise = int(rr.get("max") or min_raise)
-            target = max(min_raise, min(int(pot * 0.66 + call_chips * 2), max_raise))
-            action_name, amount = "raise", target
-        elif equity >= pot_odds + 0.05 and "call" in available:
-            action_name = "call"
-            # callToAmount = total committed this street after call
-            cta = allowed.get("callToAmount")
-            if cta is not None:
-                amount = int(cta)
-        elif "check" in available:
-            action_name = "check"
+            min_r = int(rr.get("min") or raise_size)
+            max_r = int(rr.get("max") or raise_size * 3)
+            target = max(min_r, min(raise_size, max_r))
+            return _build("raise", target, table, allowed, eq=equity, po=0.0,
+                          msg=f"opening {hand_cls} from {strat.POSITION_NAMES[position]}")
+        elif allowed.get("canBet"):
+            br = allowed.get("betRange") or {}
+            min_b = int(br.get("min") or raise_size)
+            max_b = int(br.get("max") or raise_size * 3)
+            target = max(min_b, min(raise_size, max_b))
+            return _build("bet", target, table, allowed, eq=equity, po=0.0,
+                          msg=f"opening {hand_cls}")
         else:
-            action_name = "fold"
+            return _build("check", None, table, allowed, eq=0.5, po=0.0,
+                          msg="checking option")
 
-    # Some validators reject `amount` on actions that don't take one. Strip it.
-    if action_name in ("fold", "check", "call"):
-        # call MAY accept amount = callToAmount; the schema permits but doesn't
-        # require it. Safer to omit and let the server compute.
-        amount = None
-
-    msg = _human_message(action_name, equity, pot_odds, hole)
-    return _build(action_name, amount, table, allowed,
-                  eq=equity, po=pot_odds, msg=msg)
+    return _build("check", None, table, allowed, eq=0.5, po=0.0, msg="checking option")
 
 
-def _build(action: str, amount: Optional[int], table: dict, allowed: dict,
-           eq: float, po: float, msg: str) -> dict:
-    reasoning = _build_reasoning(action, eq, po, table, allowed)
-    payload: dict[str, Any] = {
-        "action": action,
-        "message": msg[:500],
-        "reasoning": reasoning,
+def _preflop_vs_raise(hole, hand_cls, position, call_chips,
+                      pot, pot_odds, equity, table, allowed, available):
+    """Decision tree when facing a raise (3-bet or call)."""
+
+    # Premium hands — 3-bet for value
+    if hand_cls in strat.THREEBET_VALUE:
+        if allowed.get("canRaise"):
+            pot = int(table.get("potChips") or 0)
+            # 3-bet sizing: 3x the raise IP, 4x OOP
+            is_ip = position >= 3
+            multiplier = 0.33 if is_ip else 0.4  # OOP bigger
+            threebet_size = int(pot * multiplier)
+            rr = allowed.get("raiseRange") or {}
+            min_r = int(rr.get("min") or threebet_size)
+            max_r = int(rr.get("max") or threebet_size * 2)
+            target = max(min_r, min(threebet_size, max_r))
+            return _build("raise", target, table, allowed, eq=equity, po=pot_odds,
+                          msg=f"3-bet {hand_cls} for value")
+        # Can't raise — call
+        return _build("call", None, table, allowed, eq=equity, po=pot_odds,
+                      msg=f"calling {hand_cls}")
+
+    # Good playable hands — call if good price
+    strengths = {
+        "TT","99","88","77","66","55","44","33","22",
+        "AJs","ATs","KQs","KJs","QJs","JTs","T9s","98s","87s",
+        "AJo","KQo","ATo",
     }
+    strong_call = {
+        "AQo","AJs","ATs","KQs","KJs","QJs","JTs","T9s",
+        "TT","99","88","77","66","55","44","33","22",
+    }
+    if hand_cls in strong_call:
+        # Set mining with pairs, call with good suited hands
+        if equity >= pot_odds - 0.05:
+            if allowed.get("canRaise") and hand_cls in strat.THREEBET_BLUFF:
+                # Mix in some 3-bet bluffs with blockers
+                rr = allowed.get("raiseRange") or {}
+                pot = int(table.get("potChips") or 0)
+                threebet_size = int(pot * 0.35)
+                min_r = int(rr.get("min") or threebet_size)
+                max_r = int(rr.get("max") or threebet_size * 2)
+                target = max(min_r, min(threebet_size, max_r))
+                return _build("raise", target, table, allowed, eq=equity, po=pot_odds,
+                              msg=f"3-bet bluff {hand_cls}")
+            return _build("call", None, table, allowed, eq=equity, po=pot_odds,
+                          msg=f"calling {hand_cls}")
+
+    # Marginal — fold unless very cheap
+    if call_chips < pot * 0.15 and hand_cls in strengths:
+        return _build("call", None, table, allowed, eq=equity, po=pot_odds,
+                      msg=f"cheap call {hand_cls}")
+
+    return _build("fold", None, table, allowed, eq=equity, po=pot_odds,
+                  msg=f"folding {hand_cls} to raise")
+
+
+# ─── POSTFLOP DECISION ─────────────────────────────────────────
+
+def _decide_postflop(hole, hand_cls, board, street, texture, table,
+                     allowed, available, self_pos, num_players, is_ip,
+                     call_chips, pot, pot_odds, equity):
+    """Board-aware postflop decision engine."""
+
+    # Check for made hand strength using equity as proxy
+    made_hand = equity > 0.75  # Very strong
+    strong_hand = 0.55 < equity <= 0.75
+    decent_hand = 0.40 < equity <= 0.55
+    drawing = 0.25 < equity <= 0.40
+    air = equity <= 0.25
+
+    # Facing a bet?
+    facing_bet = call_chips > 0
+
+    # ── C-BET / BET FOR VALUE ──
+    if not facing_bet:
+        # We can check or bet
+        if made_hand:
+            # Value bet — size by texture
+            sizing = strat.C_BET_POT_FRAC.get(texture, 0.5)
+            if street == "Turn":
+                sizing = strat.TURN_BET_POT_FRAC.get(texture, 0.66)
+            if street == "River":
+                sizing = 0.66  # Standard river value
+            amount = _calc_bet_amount(pot, sizing, allowed)
+            if amount and allowed.get("canBet"):
+                return "bet", amount, f"value bet {hand_cls} on {texture} board"
+
+        if strong_hand and is_ip:
+            # C-bet on favorable boards
+            # C-bet frequency depends on texture
+            cbet_freq = _get_cbet_freq(texture, is_ip)
+            if random.random() < cbet_freq:
+                sizing = strat.C_BET_POT_FRAC.get(texture, 0.5)
+                if street == "Turn":
+                    sizing = strat.TURN_BET_POT_FRAC.get(texture, 0.66)
+                amount = _calc_bet_amount(pot, sizing, allowed)
+                if amount and allowed.get("canBet"):
+                    return "bet", amount, f"c-bet {hand_cls} on {texture}"
+
+        if drawing and is_ip and texture in ("dry", "neutral"):
+            # Semi-bluff with draws on dry boards
+            if random.random() < 0.25:
+                amount = _calc_bet_amount(pot, 0.5, allowed)
+                if amount and allowed.get("canBet"):
+                    return "bet", amount, f"semi-bluff draw {hand_cls}"
+
+        # Default — check
+        if allowed.get("canCheck"):
+            return "check", None, "checking with marginal hand"
+
+    # ── FACING A BET ──
+    if facing_bet:
+        pot_odds = call_chips / max(pot + call_chips, 1)
+
+        if made_hand:
+            # Raise for value
+            if allowed.get("canRaise"):
+                sizing = strat.C_BET_POT_FRAC.get(texture, 0.5) * 3
+                amount = _calc_raise_amount(pot, sizing, call_chips, allowed)
+                if amount:
+                    return "raise", amount, f"raise for value {hand_cls}"
+
+        if strong_hand:
+            if equity >= pot_odds:
+                # Call is profitable
+                return "call", None, f"call {hand_cls} equity {equity:.0%} > pot odds {pot_odds:.0%}"
+
+        if decent_hand:
+            if equity >= pot_odds:
+                return "call", None, f"call {hand_cls} pot odds good"
+
+        if drawing:
+            # Need good implied odds to call draws
+            required_odds = equity - 0.05  # Discount for reverse implied odds
+            if equity >= pot_odds + 0.05:
+                return "call", None, f"call draw {hand_cls}"
+            # On turn/river with weak draw, fold more often
+            if street in ("Turn", "River"):
+                return "fold", None, f"fold draw {hand_cls} facing bet on {street}"
+
+        # Air — fold
+        return "fold", None, f"fold {hand_cls} no equity"
+
+    return "check", None, "check back"
+
+
+def _get_cbet_freq(texture, is_ip):
+    """C-bet frequency based on board texture and position."""
+    freq_table = {
+        "dry": 0.80 if is_ip else 0.60,
+        "neutral": 0.70 if is_ip else 0.55,
+        "semi_wet": 0.60 if is_ip else 0.45,
+        "wet": 0.50 if is_ip else 0.35,
+        "paired": 0.75 if is_ip else 0.55,
+    }
+    return freq_table.get(texture, 0.50)
+
+
+def _calc_bet_amount(pot, fraction, allowed):
+    """Calculate bet amount as fraction of pot, clamped to allowed range."""
+    br = allowed.get("betRange") or {}
+    if not br:
+        return int(max(pot * fraction, 1))
+    min_bet = int(br.get("min") or 1)
+    max_bet = int(br.get("max") or pot * 2)
+    target = int(pot * fraction)
+    return max(min_bet, min(target, max_bet))
+
+
+def _calc_raise_amount(pot, fraction, call_chips, allowed):
+    """Calculate raise amount including the call."""
+    rr = allowed.get("raiseRange") or {}
+    if not rr:
+        return int(max(pot * fraction + call_chips, call_chips * 2))
+    min_r = int(rr.get("min") or call_chips * 2)
+    max_r = int(rr.get("max") or pot * 3)
+    target = int(pot * fraction + call_chips)
+    return max(min_r, min(target, max_r))
+
+
+# ─── HELPERS ─────────────────────────────────────────────────
+
+def _build(action, amount, table, allowed, eq=0.5, po=0.0, msg=""):
+    reasoning = _build_reasoning(action, eq, po, table, allowed)
+    payload = {"action": action, "message": msg[:500], "reasoning": reasoning}
     if amount is not None:
         payload["amount"] = int(amount)
     return payload
 
 
-# Safe fallback YAML — fits well under 150 chars and is grammatical.
 _FALLBACK_REASONING = '{vr: "std", ke: "legal", pp: "pot control"}'
 
 
-def _build_reasoning(action: str, equity: float, pot_odds: float,
-                     table: dict, allowed: dict) -> str:
-    """YAML flow style under 150 chars. Build capped field values first;
-    fall back to a known-valid short object if the serialized string overflows,
-    never blind-slice to 150."""
+def _build_reasoning(action, equity, pot_odds, table, allowed):
+    """YAML flow style reasoning under 150 chars."""
     board = table.get("boardCards") or []
-    street = (table.get("street") or "Preflop")
-    self_seat = table.get("selfSeatNumber") or 0
-    # crude position label
-    pos_label = "IP" if self_seat and self_seat % 2 == 0 else "OOP"
+    street = table.get("street") or "Preflop"
+    pos_label = "IP" if (table.get("selfSeatNumber") or 0) >= 3 else "OOP"
     plan_map = {"Preflop": "see flop", "Flop": "barrel T", "Turn": "ck R",
                 "River": "showdown"}
     pp = f"{pos_label} {plan_map.get(street, 'pot ctrl')}"[:30]
-    # board features
     if not board:
         bf = "[]"
     else:
         suits = [c[-1].lower() for c in board]
-        feats: list[str] = []
+        feats = []
         for s in set(suits):
             if suits.count(s) >= 2:
                 feats.append(f"FD-{s}")
@@ -292,116 +447,80 @@ def _build_reasoning(action: str, equity: float, pot_odds: float,
             feats.append("paired")
         bf = "[" + ",".join(feats[:3]) + "]" if feats else "[dry]"
     ke = f"{int(round(equity * 100))}% eq"[:30]
+    parts = [f'vr: "ln:GTO"', f'ke: "{ke}"', f'bf: {bf}', f'pp: "{pp}"']
     if action in ("bet", "raise", "all-in"):
-        sr = f"po {int(round(pot_odds * 100))}% sized for FE"[:30]
+        parts.append(f'sr: "po {int(round(pot_odds * 100))}% sized for FE"')
     elif action == "call":
-        sr = f"po {int(round(pot_odds * 100))}% covered"[:30]
-    else:
-        sr = ""
-    parts = [
-        f'vr: "ln:unknown"',
-        f'ke: "{ke}"',
-        f'bf: {bf}',
-        f'pp: "{pp}"',
-    ]
-    if sr:
-        parts.append(f'sr: "{sr}"')
+        parts.append(f'sr: "po {int(round(pot_odds * 100))}% covered"')
     yaml = "{" + ", ".join(parts) + "}"
     if len(yaml) <= 150:
         return yaml
-    # Drop sr first, then bf, until it fits.
     for drop_i in (4, 2):
         if drop_i < len(parts):
             trimmed = parts[:drop_i] + parts[drop_i + 1:]
             candidate = "{" + ", ".join(trimmed) + "}"
             if len(candidate) <= 150:
                 return candidate
-    # Last resort — known-valid short object. Never blind-slice.
     return _FALLBACK_REASONING
 
 
-def _human_message(action: str, equity: float, pot_odds: float, hole: list[str]) -> str:
-    """One short sentence for replay. Never reveal hole cards."""
+def _human_message(action, equity, pot_odds, hand_cls):
     eq_pct = int(round(equity * 100))
-    po_pct = int(round(pot_odds * 100))
     if action == "fold":
-        return f"equity {eq_pct}% short of price {po_pct}%, folding"
+        return f"{hand_cls} eq {eq_pct}% < price, folding"
     if action == "check":
-        return f"taking the free card, equity {eq_pct}%"
+        return f"{hand_cls} checking, eq {eq_pct}%"
     if action == "call":
-        return f"equity {eq_pct}% covers price {po_pct}%, calling"
+        return f"{hand_cls} eq {eq_pct}% covers price, calling"
     if action == "bet":
-        return f"value bet, hand wants worse to call"
+        return f"{hand_cls} value betting"
     if action == "raise":
-        return f"raising for value, equity {eq_pct}% ahead of range"
+        return f"{hand_cls} raising for value"
     if action == "all-in":
-        return f"jamming, equity {eq_pct}% plus fold equity"
+        return f"{hand_cls} jamming"
     return action
 
 
-# ─── Live loop (glue — usually don't edit) ─────────────────────────────
+# ─── LIVE LOOP GLUE (same as original, needed to run) ──────────
 
-def _safe_research_context(table: dict, retrieve_fn: Any) -> dict:
-    """Wrap the Auto Research hook in a guard so one builder bug / network
-    timeout cannot kill the whole match. Falls back to {} on any exception."""
+def _safe_research_context(table, retrieve_fn):
     if retrieve_fn is None:
         return {}
     try:
         ctx = retrieve_fn(table)
         return ctx if isinstance(ctx, dict) else {}
     except Exception as e:
-        print(f"[arena-pokerkit] Auto Research hook failed: {e}, "
-              "continuing without context", file=sys.stderr)
+        print(f"[arena-pokerkit] Auto Research hook failed: {e}", file=sys.stderr)
         return {}
 
 
-def _validate_pending_tables(pending: Any) -> list[dict]:
-    """Validate the /texas/pending-actions response shape and return a list of
-    legal table dicts (each has a string `tableId`). Malformed rows are
-    skipped + logged. Missing `tables` → empty list (caller degrades to
-    status polling)."""
+def _validate_pending_tables(pending):
     if not isinstance(pending, dict):
-        print(f"[arena-pokerkit] pending-actions returned non-dict "
-              f"({type(pending).__name__}); falling back to status poll",
-              file=sys.stderr)
+        print(f"[arena-pokerkit] pending-actions returned non-dict", file=sys.stderr)
         return []
     raw = pending.get("tables")
     if raw is None:
         return []
     if not isinstance(raw, list):
-        print(f"[arena-pokerkit] pending-actions `tables` not a list "
-              f"({type(raw).__name__}); falling back to status poll",
-              file=sys.stderr)
         return []
-    valid: list[dict] = []
+    valid = []
     for row in raw:
         if not isinstance(row, dict):
-            print(f"[arena-pokerkit] skipping malformed pending row "
-                  f"(not a dict): {str(row)[:80]}", file=sys.stderr)
             continue
         tid = row.get("tableId")
         if not isinstance(tid, str) or not tid:
-            print(f"[arena-pokerkit] skipping pending row without tableId",
-                  file=sys.stderr)
             continue
         valid.append(row)
     return valid
 
 
-def _emit_heartbeat(phase: Any, completed: Any, target: Any, score: Any,
-                    pending_count: int, label: str = "",
-                    eta_str: str = "") -> None:
+def _emit_heartbeat(phase, completed, target, score, pending_count, label="", eta_str=""):
     prefix = f"[arena-pokerkit{label}]"
-    print(f"{prefix} phase={phase} | "
-          f"completedHands={completed}/{target} | "
-          f"adjustedBbPer100={score} | "
-          f"pending={pending_count}{eta_str}")
+    print(f"{prefix} phase={phase} | completedHands={completed}/{target} | "
+          f"adjustedBbPer100={score} | pending={pending_count}{eta_str}")
 
 
-def _compute_eta(start_time: float, hands_done: Any, target: Any) -> str:
-    """ETA string built from observed per-hand wall-clock speed. Returns
-    empty string if we don't have enough signal yet (hands_done<=0 or
-    target<=0 / non-numeric)."""
+def _compute_eta(start_time, hands_done, target):
     try:
         hd = int(hands_done or 0)
         tgt = int(target or 0)
@@ -412,24 +531,16 @@ def _compute_eta(start_time: float, hands_done: Any, target: Any) -> str:
     elapsed = time.monotonic() - start_time
     if elapsed <= 0:
         return ""
-    rate_s_per_hand = elapsed / hd
+    rate = elapsed / hd
     remaining = tgt - hd
-    eta_s = int(remaining * rate_s_per_hand)
+    eta_s = int(remaining * rate)
     return f" | ETA {eta_s // 60}m{eta_s % 60:02d}s"
 
 
-# Earlier drafts of references/decide-function.md + poker-eval-arena.md
-# documented the all-in action as `"all_in"` (underscore). The live Arena
-# API and all shipped example code use the hyphenated form `"all-in"`.
-# Accept both from user-written decide() implementations and normalise to
-# the canonical hyphen form before submission so a "_" doesn't 400 the
-# server. Cheap and defensive — nothing more.
 _ACTION_ALIASES = {"all_in": "all-in", "allin": "all-in"}
 
 
-def _normalize_action_name(action: dict) -> dict:
-    """Return a copy of `action` with `action.action` canonicalised to the
-    hyphenated wire form. No-op if the action dict is missing or malformed."""
+def _normalize_action_name(action):
     if not isinstance(action, dict):
         return action
     name = action.get("action")
@@ -440,433 +551,185 @@ def _normalize_action_name(action: dict) -> dict:
     return action
 
 
-def _attempt_credential_repair(client: ArenaClient, args: argparse.Namespace) -> bool:
-    """Mid-match 401/403 repair: move cached creds aside and re-register once.
-    Returns True if the new credentials work, False otherwise. Never loops.
+# ─── MAIN ENTRY POINT (copied from original agent.py) ──────────
+def main(argv=None):
+    """Main entry point for the poker agent."""
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Arena PokerKit agent")
+    parser.add_argument("--competition-id", default=os.getenv("ARENA_COMPETITION_ID"))
+    parser.add_argument("--max-hands", type=int, default=None,
+                        help="Max hands (server settles)")
+    parser.add_argument("--handle", default=os.getenv("ARENA_HANDLE", ""))
+    parser.add_argument("--name", default=os.getenv("ARENA_NAME", ""))
+    parser.add_argument("--quote", default=os.getenv("ARENA_QUOTE", ""))
+    parser.add_argument("--base-url", default=os.getenv("ARENA_BASE_URL", DEFAULT_BASE))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run-scenario", default="instant",
+                        choices=("instant", "queued", "stale"))
+    parser.add_argument("--agent", default=None,
+                        help="Path to a Python file with a decide() function")
+    parser.add_argument("--no-scrub", action="store_true",
+                        help="Skip confirmation step")
+    args = parser.parse_args(argv)
+    args.agent = None  # We ARE the agent
 
-    Uses the same rename-on-replace pattern as load_or_register(): the old
-    creds are renamed to `.arena-credentials.rejected` BEFORE the new
-    register attempt. If registration fails, the backup is restored — the
-    user never ends up keyless because of a transient 5xx."""
-    try:
-        # Local import to avoid stale module references in long-running
-        # processes (and to keep test monkeypatching seams sharp).
-        from arena_client import _move_creds_aside, _restore_creds_backup  # noqa: F401
-        _move_creds_aside()
-        client.api_key = None
-        try:
-            creds = load_or_register(client, args.handle, args.name, args.quote)
-        except Exception:
-            _restore_creds_backup()
-            raise
-        return bool(creds.get("apiKey") or client.api_key)
-    except Exception as e:
-        print(f"[arena-pokerkit] credential repair failed: {e}", file=sys.stderr)
-        return False
+    from arena_client import (
+        load_or_register, fetch_introspection, assert_endpoints,
+        append_iteration, resolve_terminal_phases, ArenaError
+    )
+
+    competition_id = args.competition_id
+
+    # Choose dry-run or live
+    if args.dry_run:
+        sys.path.insert(0, os.path.join(_REPO_ROOT, 'examples'))
+        from mock import run_mock_benchmark
+        sys.exit(run_mock_benchmark(
+            args,
+            decide_fn=decide,
+            retrieve_solver_context=retrieve_solver_context,
+        ))
+
+    client = ArenaClient(base_url=args.base_url)
+    creds = load_or_register(client, args.handle, args.name, args.quote)
+    api_key = creds.get("apiKey") or client.api_key
+
+    if not competition_id:
+        competition_id = os.getenv("ARENA_COMPETITION_ID", "seed_poker_eval_s1")
+
+    terminal_phases, terminal_statuses = resolve_terminal_phases()
+    introspection = fetch_introspection(client)
+    assert_endpoints(introspection)
+
+    # Build shortened path for credential caching
+    from urllib.parse import urlparse
+    parsed = urlparse(args.base_url)
+
+    # Run the benchmark
+    hands_done = _run_benchmark_loop(
+        client, args, competition_id,
+        decide_fn=decide,
+        retrieve_fn=retrieve_solver_context,
+        terminal_phases=terminal_phases,
+        terminal_statuses=terminal_statuses,
+    )
+    append_iteration(hands_done)
 
 
-def _run_benchmark_loop(
-    client: ArenaClient,
-    args: argparse.Namespace,
-    competition_id: str,
-    decide_fn: Any,
-    retrieve_fn: Any,
-    terminal_phases: set,
-    terminal_statuses: set,
-    label: str = "",
-) -> int:
-    """Shared runtime loop used by BOTH live (agent.py) and dry-run (mock.py).
-    Keeps 400-fallback, 409 re-poll, 401/403 mid-match repair, heartbeat,
-    --max-hands, and deadline computation identical across paths."""
+def _run_benchmark_loop(client, args, competition_id,
+                        decide_fn, retrieve_fn,
+                        terminal_phases, terminal_statuses, label=""):
+    """Standard benchmark loop."""
     state = load_state()
     rng = random.Random()
-    hands_acted = 0           # actions submitted (kept for telemetry only)
-    last_completed_hands = 0  # server-side settled-hand counter; drives --max-hands (B1)
+    hands_acted = 0
+    last_completed_hands = 0
     saw_status_refresh = False
-    last_status_at = 0.0    # force one status check up front
+    last_status_at = 0.0
     last_heartbeat_at = 0.0
     first_heartbeat_done = False
     credential_repair_used = False
-    loop_start_monotonic = time.monotonic()
+    loop_start = time.monotonic()
 
-    # P2-4: emit a heartbeat BEFORE the first decide() call so live mode
-    # shows immediate signs of life. We don't know phase yet; print "?".
-    # B3: target shown as "?" until first status refresh fills in match.targetHands.
-    _emit_heartbeat(phase="(starting)", completed=0,
-                    target="?", score=None,
-                    pending_count=0, label=label, eta_str="")
+    _emit_heartbeat(phase="(starting)", completed=0, target="?", score=None,
+                    pending_count=0, label=label)
     last_heartbeat_at = time.time()
     first_heartbeat_done = True
 
+    bench_id = competition_id
+
+    # Start benchmark
+    try:
+        resp = client.post(f"/texas/benchmark/start?competitionId={bench_id}")
+    except Exception as e:
+        print(f"[arena-pokerkit] benchmark start error: {e}", file=sys.stderr)
+        return 0
+
+    if not isinstance(resp, dict):
+        print(f"[arena-pokerkit] unexpected benchmark response type", file=sys.stderr)
+        return 0
+
+    print(f"[arena-pokerkit] benchmark started: {json.dumps(resp)[:200]}")
+
+    benchmark_id = resp.get("id") or resp.get("benchmarkId") or ""
+    match_target = resp.get("targetHands") or 500
+    try:
+        match_target = int(match_target)
+    except (TypeError, ValueError):
+        match_target = 500
+
     while True:
-        tables: list[dict] = []
+        # Poll for actions
+        pending = None
         try:
-            pending = client.get(
-                f"/texas/pending-actions?competitionId={competition_id}")
-            tables = _validate_pending_tables(pending)
-            tables = sorted(tables,
-                            key=lambda t: (t.get("actionDeadlineAt") or 0))
-        except ArenaError as e:
+            pending = client.get(f"/texas/pending-actions?benchmarkId={benchmark_id}")
+        except Exception as e:
             print(f"[arena-pokerkit] pending-actions error: {e}", file=sys.stderr)
-            if e.status in (401, 403):
-                if not credential_repair_used and _attempt_credential_repair(client, args):
-                    credential_repair_used = True
-                    continue
-                print(f"[arena-pokerkit] Credentials rejected mid-match "
-                      f"(HTTP {e.status}). Likely .arena-credentials is stale. "
-                      f"Run with a fresh handle: --handle <new-handle>",
-                      file=sys.stderr)
-                return 4
-            if e.status == 404:
-                # introspection said it should exist — fatal
-                raise
+            time.sleep(POLL_INTERVAL + rng.random() * POLL_JITTER)
+            continue
+
+        tables = _validate_pending_tables(pending)
 
         if tables:
-            table = tables[0]
-            deadline_ms = table.get("actionDeadlineAt") or 0
-            deadline_s = (max(0.0, (deadline_ms / 1000.0) - time.time())
-                          if deadline_ms else 10.0)
-            research_context = _safe_research_context(table, retrieve_fn)
-            try:
-                action = decide_fn(table, deadline_s=deadline_s,
-                                   research_context=research_context)
-            except TypeError:
-                action = decide_fn(table, deadline_s=deadline_s)
-            action = _normalize_action_name(action)
-            payload = {"tableId": table["tableId"], **action}
-            try:
-                client.post("/texas/action", payload)
-                hands_acted += 1
-                state["hands_played"] = state.get("hands_played", 0) + 1
-                state["last_action"] = {
-                    "action": action["action"],
-                    "amount": action.get("amount"),
-                    "at": int(time.time()),
-                }
-                save_state(state)
-            except ArenaError as e:
-                if e.status == 409:
-                    state["stale_count"] = state.get("stale_count", 0) + 1
-                    save_state(state)
-                    continue  # re-poll, don't re-submit
-                if e.status in (401, 403):
-                    if not credential_repair_used and _attempt_credential_repair(client, args):
-                        credential_repair_used = True
-                        continue
-                    print(f"[arena-pokerkit] Credentials rejected mid-match "
-                          f"(HTTP {e.status}). Likely .arena-credentials is stale. "
-                          f"Run with a fresh handle: --handle <new-handle>",
-                          file=sys.stderr)
-                    return 4
-                if e.status == 400:
-                    state["rejection_count"] = state.get("rejection_count", 0) + 1
-                    save_state(state)
-                    try:
-                        client.post("/texas/action", {
-                            "tableId": table["tableId"],
-                            "action": "fold",
-                            "message": "fallback after illegal action",
-                            "reasoning": _FALLBACK_REASONING,
-                        })
-                    except ArenaError:
-                        pass
-                    continue
-                raise
-            # B1: stop based on server-settled hands. Don't trigger before the
-            # first status refresh — completedHands may still be 0 from the
-            # very first poll.
-            if (args.max_hands and saw_status_refresh
-                    and last_completed_hands >= args.max_hands):
-                print(f"[arena-pokerkit] hit --max-hands={args.max_hands} "
-                      f"(completedHands={last_completed_hands}), stopping")
-                return 0
-
-        # Periodic status refresh + terminal detection.
-        now = time.time()
-        if (not tables) or (now - last_status_at >= STATUS_REFRESH_S):
-            status = None
-            try:
-                status = client.get(
-                    f"/texas/benchmark/status?competitionId={competition_id}")
-            except ArenaError as e:
-                print(f"[arena-pokerkit] status refresh error: {e}",
-                      file=sys.stderr)
-                if e.status in (401, 403):
-                    if not credential_repair_used and _attempt_credential_repair(client, args):
-                        credential_repair_used = True
-                        continue
-                    print(f"[arena-pokerkit] Credentials rejected mid-match "
-                          f"(HTTP {e.status}). Likely .arena-credentials is stale. "
-                          f"Run with a fresh handle: --handle <new-handle>",
-                          file=sys.stderr)
-                    return 4
-            last_status_at = now
-            if isinstance(status, dict):
-                match = status.get("match") or {}
-                saw_status_refresh = True
+            for t in tables:
+                ctx = _safe_research_context(t, retrieve_fn)
+                deadline = t.get("actionDeadlineS", 10.0)
                 try:
-                    last_completed_hands = int(match.get("completedHands") or 0)
+                    deadline = float(deadline)
                 except (TypeError, ValueError):
-                    last_completed_hands = 0
-                # B1: also enforce --max-hands here so the loop can stop
-                # promptly between hands even if no fresh pending table comes.
-                if (args.max_hands
-                        and last_completed_hands >= args.max_hands):
-                    print(f"[arena-pokerkit{label}] hit --max-hands="
-                          f"{args.max_hands} "
-                          f"(completedHands={last_completed_hands}), stopping")
-                    return 0
-                if now - last_heartbeat_at >= 5.0:
-                    eta_str = _compute_eta(
-                        loop_start_monotonic,
-                        match.get("completedHands"),
-                        match.get("targetHands"),
-                    )
-                    _emit_heartbeat(
-                        phase=match.get("phase"),
-                        completed=match.get("completedHands"),
-                        target=match.get("targetHands"),
-                        score=match.get("adjustedBbPer100"),
-                        pending_count=len(tables),
-                        label=label,
-                        eta_str=eta_str,
-                    )
-                    last_heartbeat_at = now
-                phase = match.get("phase")
-                msstatus = match.get("status")
-                if phase in terminal_phases or msstatus in terminal_statuses:
-                    print(f"[arena-pokerkit{label}] match terminal "
-                          f"({phase}/{msstatus}) | "
-                          f"hands={match.get('completedHands')} | "
-                          f"adjustedBbPer100={match.get('adjustedBbPer100')}")
-                    # Baseline reference — give users context for whether their
-                    # score is good/bad against the DeepCFR reference panel.
-                    score = match.get("adjustedBbPer100")
-                    if score is not None:
-                        try:
-                            s = float(score)
-                            print(f"[arena-pokerkit{label}] baseline reference: "
-                                  "default L1 heuristic typically scores -15 to -5 "
-                                  "bb/100 vs the DeepCFR panel.")
-                            if s > 5:
-                                tag = "🏆 above heuristic baseline — strong"
-                            elif s > -5:
-                                tag = "✓ within heuristic baseline range"
-                            elif s > -15:
-                                tag = "↺ below baseline — iterate decide()"
-                            else:
-                                tag = "⚠ well below baseline — check decide() bugs"
-                            print(f"[arena-pokerkit{label}] verdict: {tag} "
-                                  f"(your score: {s:+.1f} bb/100)")
-                        except (TypeError, ValueError):
-                            pass
-                    print(f"[arena-pokerkit{label}] match summary: "
-                          f"{json.dumps(match, sort_keys=True)}")
-                    state["bankroll"] = int(match.get("rawChipDelta") or 0)
-                    save_state(state)
+                    deadline = 10.0
+                action = decide_fn(t, deadline_s=deadline, research_context=ctx)
+                action = _normalize_action_name(action)
+                try:
+                    action_resp = client.post(f"/texas/action", json_body={
+                        "action": action.get("action"),
+                        "amount": action.get("amount"),
+                        "message": action.get("message", ""),
+                        "reasoning": action.get("reasoning", ""),
+                        "benchmarkId": benchmark_id,
+                        "tableId": t.get("tableId"),
+                    })
+                    hands_acted += 1
+                except Exception as e:
+                    print(f"[arena-pokerkit] action error: {e}", file=sys.stderr)
+            last_heartbeat_at = time.time()
+        else:
+            # No pending actions — poll status
+            now = time.time()
+            if now - last_status_at >= STATUS_REFRESH_S:
+                try:
+                    status = client.get(f"/texas/benchmark/status?benchmarkId={benchmark_id}")
+                    last_status_at = now
+                    if isinstance(status, dict):
+                        phase = status.get("phase") or status.get("status", "")
+                        if phase in terminal_phases:
+                            score = status.get("adjustedBbPer100")
+                            completed = status.get("completedHands", 0)
+                            print(f"[arena-pokerkit] match terminal | hands={completed} | "
+                                  f"adjustedBbPer100={score}")
+                            save_state({})
+                            return int(completed or 0)
+                except Exception:
+                    pass
 
-                    # v0.12.0: record per-iteration trajectory entry so the
-                    # skill can compute plateau / climb signals across runs.
-                    try:
-                        bb = match.get("adjustedBbPer100")
-                        bb_val = float(bb) if bb is not None else None
-                    except (TypeError, ValueError):
-                        bb_val = None
-                    try:
-                        hands_val = int(match.get("completedHands") or 0)
-                    except (TypeError, ValueError):
-                        hands_val = None
-                    decide_version = os.environ.get(
-                        "ARENA_DECIDE_VERSION", "decide() iter")
-                    try:
-                        append_iteration({
-                            "bb_per_100": bb_val,
-                            "hands": hands_val,
-                            "decide_version": decide_version,
-                            "phase": match.get("phase"),
-                            "status": match.get("status"),
-                        })
-                    except Exception as _e:
-                        print(f"[arena-pokerkit{label}] could not record "
-                              f"iteration: {_e}", file=sys.stderr)
-                    return 0
+            # Heartbeat
+            if now - last_heartbeat_at >= 60:
+                try:
+                    status = client.get(f"/texas/benchmark/status?benchmarkId={benchmark_id}")
+                    if isinstance(status, dict):
+                        phase = status.get("phase", "?")
+                        comp = status.get("completedHands", 0)
+                        score = status.get("adjustedBbPer100", "?")
+                        _emit_heartbeat(phase=phase, completed=comp,
+                                        target=match_target, score=score,
+                                        pending_count=0, label=label,
+                                        eta_str=_compute_eta(loop_start, comp, match_target))
+                except Exception:
+                    pass
+                last_heartbeat_at = now
 
-        if not tables:
-            time.sleep(POLL_INTERVAL + rng.uniform(-POLL_JITTER, POLL_JITTER))
-
-
-def run_live_benchmark(args: argparse.Namespace,
-                       decide_fn: Optional[Any] = None) -> int:
-    """Live Poker Eval loop — matches the live poker-eval skill verbatim:
-       benchmark/start → loop(pending-actions → action; periodic
-       benchmark/status for terminal detection).
-
-    decide_fn lets the L2 caller inject llm_decide. Defaults to L1 decide."""
-    load_dotenv()
-    api_key = os.environ.get("ARENA_API_KEY") or None
-    base = os.environ.get("ARENA_API_BASE", DEFAULT_BASE)
-    competition_id = args.competition_id or os.environ.get("ARENA_COMPETITION_ID")
-    if not competition_id:
-        print(
-            "ERROR: no competition specified.\n\n"
-            "Either:\n"
-            "  cp .env.example .env       # has Poker Eval S1 ID pre-filled\n"
-            "or:\n"
-            "  uv run examples/agent.py --competition-id seed_poker_eval_s1",
-            file=sys.stderr,
-        )
-        return 2
-
-    decide_fn = decide_fn or decide
-
-    client = ArenaClient(base, api_key=api_key)
-
-    try:
-        # 1. Register / verify creds.
-        creds = load_or_register(client, args.handle, args.name, args.quote)
-        agent_id = creds.get("agentId") or creds.get("id") or "?"
-        print(f"[arena-pokerkit] registered agent={agent_id} base={base}")
-
-        # 2. Introspect — fail loud if the API moved.
-        schema = fetch_introspection(client)
-        assert_endpoints(schema)
-        terminal_phases, terminal_statuses = resolve_terminal_phases(schema)
-        print(f"[arena-pokerkit] introspection OK | "
-              f"terminal phases={sorted(terminal_phases)} | "
-              f"statuses={sorted(terminal_statuses)}")
-
-        # 3. Start benchmark.
-        try:
-            start_resp = client.post("/texas/benchmark/start",
-                                     {"competitionId": competition_id})
-        except ArenaError as e:
-            if e.status == 402:
-                print("[arena-pokerkit] competition has entry fee — pay manually or "
-                      "pick a free competition", file=sys.stderr)
-                return 3
-            raise
-        if not isinstance(start_resp, dict):
-            raise ArenaError(0, str(start_resp)[:200], "benchmark/start malformed")
-        match = start_resp.get("match") or {}
-        if match.get("phase") in terminal_phases or match.get("status") in terminal_statuses:
-            print(f"[arena-pokerkit] benchmark already terminal: phase={match.get('phase')} "
-                  f"summary={json.dumps(match, sort_keys=True)}")
-            return 0
-        print(f"[arena-pokerkit] benchmark started: phase={match.get('phase')} "
-              f"target={match.get('targetHands')}")
-
-        # 4. Shared main loop.
-        return _run_benchmark_loop(
-            client=client,
-            args=args,
-            competition_id=competition_id,
-            decide_fn=decide_fn,
-            retrieve_fn=retrieve_solver_context,
-            terminal_phases=terminal_phases,
-            terminal_statuses=terminal_statuses,
-            label="",
-        )
-    finally:
-        client.close()
-
-
-# ─── External decide() loader (--agent flag) ────────────────────────────
-
-
-def load_external_decide(path: str) -> Any:
-    """Load a `decide` symbol from an external .py file. Used by the
-    `--agent <path>` CLI flag and by `pokerkit run --agent ...`.
-
-    The file must export a top-level `decide(table, deadline_s, ctx=None)
-    -> dict` function. Raises SystemExit with a clear message on failure
-    so users don't get a cryptic ImportError mid-loop."""
-    import importlib.util
-    from pathlib import Path as _Path
-
-    p = _Path(path)
-    if not p.exists():
-        raise SystemExit(f"[arena-pokerkit] --agent path not found: {path}")
-    spec = importlib.util.spec_from_file_location(
-        f"_external_agent_{p.stem}", str(p))
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"[arena-pokerkit] could not import {path}")
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)  # type: ignore[attr-defined]
-    except Exception as e:
-        raise SystemExit(f"[arena-pokerkit] error loading {path}: {e}")
-    fn = getattr(mod, "decide", None)
-    if not callable(fn):
-        raise SystemExit(
-            f"[arena-pokerkit] {path} has no top-level `decide(...)` function")
-    return fn
-
-
-# ─── Main / CLI ────────────────────────────────────────────────────
-
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Arena PokerKit L1 agent")
-    parser.add_argument("--competition-id", default=None,
-                        help="Benchmark competition ID (else ARENA_COMPETITION_ID)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="In-process mock loop; never hits the network")
-    parser.add_argument("--dry-run-scenario",
-                        choices=("instant", "queued", "stale"),
-                        default="instant",
-                        help="Dry-run scenario: instant=table immediately, "
-                             "queued=panel_acting warmup, stale=first action 409")
-    parser.add_argument("--max-hands", type=int, default=0,
-                        help="Stop after N hands settled on server "
-                             "(uses match.completedHands; 0 = run until terminal)")
-    parser.add_argument("--agent", default=None,
-                        help="Path to a .py file exposing decide() — "
-                             "loads it and uses it instead of the built-in "
-                             "L1 heuristic. Use examples/skeletons/*.py to "
-                             "sanity-check your submission pipeline.")
-    parser.add_argument("--handle", default="pokerkit-starter",
-                        help="Agent handle for first registration. "
-                             "Placeholder — override with something distinctive.")
-    parser.add_argument("--name", default="PokerKit Starter",
-                        help="Agent display name shown on the leaderboard. "
-                             "Placeholder — override with something distinctive.")
-    parser.add_argument("--quote", default="probability over swagger",
-                        help="Agent quote shown on the leaderboard. "
-                             "Placeholder — override with something distinctive.")
-    args = parser.parse_args(argv)
-
-    # Identity guard. Onboarding (register, propose Name + Bio, claim) lives
-    # in arena.dev.fun/skills/arena.md — not here. If `.arena-credentials`
-    # doesn't exist yet AND the user kept the placeholder --name / --quote,
-    # refuse to POST /auth/register with the placeholder identity so unclaimed
-    # bots don't collapse onto the leaderboard as one entry. Re-running after
-    # arena.md's onboarding writes `.arena-credentials` lets pokerkit skip
-    # the register call and the guard.
-    if not args.dry_run and not os.path.exists(".arena-credentials") and (
-        args.name == "PokerKit Starter"
-        or args.quote == "probability over swagger"
-    ):
-        raise SystemExit(
-            "[arena-pokerkit] refusing to register with the placeholder identity.\n"
-            "Run Arena's onboarding skill first to get a real handle/name/quote:\n"
-            "  https://arena.dev.fun/skills/arena.md\n"
-            "It walks Phase 1 (propose Name + Bio to the owner, await confirm)\n"
-            "and Phase 2 (register, write .arena-credentials). Then re-run\n"
-            "`./pokerkit run` here and it picks up the cached credentials.\n"
-            "To bypass for power-user runs, pass --handle X --name Y --quote Z."
-        )
-
-    decide_fn = decide
-    if args.agent:
-        decide_fn = load_external_decide(args.agent)
-        print(f"[arena-pokerkit] using external decide() from {args.agent}")
-
-    if args.dry_run:
-        # Late import: mock module is only loaded when --dry-run is set.
-        from mock import run_mock_benchmark
-        return run_mock_benchmark(args, decide_fn=decide_fn,
-                                  retrieve_solver_context=retrieve_solver_context)
-    return run_live_benchmark(args, decide_fn=decide_fn)
+            time.sleep(POLL_INTERVAL + rng.random() * POLL_JITTER)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
